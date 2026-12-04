@@ -462,10 +462,20 @@ class MqttSession:
 
     async def _await_subscription_tasks(self) -> None:
         # Re-loop because new subscriptions can be registered (adding tasks)
-        # while we are awaiting the current snapshot.
+        # while we are awaiting the current snapshot. Discard finished tasks
+        # synchronously because done_callbacks run on a later event-loop turn:
+        # if a task finished earlier in this turn, asyncio.gather returns
+        # without yielding and the loop would spin forever.
         while self._subscription_tasks:
             pending = tuple(self._subscription_tasks)
-            await asyncio.gather(*pending)
+            logger.debug("awaiting pending subscription tasks", count=len(pending))
+
+            try:
+                await asyncio.gather(*pending)
+            finally:
+                self._subscription_tasks.difference_update(
+                    task for task in pending if task.done()
+                )
 
     async def _await_dispatch_tasks(self) -> None:
         # The listener is already stopped, so no new dispatch tasks appear.

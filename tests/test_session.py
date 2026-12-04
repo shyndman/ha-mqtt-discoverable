@@ -613,3 +613,142 @@ def test_wait_closed_before_connect_raises() -> None:
             await session.wait_closed()
 
     asyncio.run(scenario())
+
+
+def test_publish_does_not_livelock_when_subscription_completes_same_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream_gate = asyncio.Event()
+    subscribe_gates: list[asyncio.Future[None]] = []
+    published: list[tuple[str, object]] = []
+
+    class _IdleStream:
+        def __aiter__(self) -> "_IdleStream":
+            return self
+
+        async def __anext__(self) -> Message:
+            await stream_gate.wait()
+            raise StopAsyncIteration
+
+    class _ControlledSubscribeClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_ControlledSubscribeClient":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            stream_gate.set()
+
+        async def publish(
+            self, topic: str, payload: object = None, **_kwargs: object
+        ) -> None:
+            published.append((topic, payload))
+
+        async def subscribe(self, *_args: object, **_kwargs: object) -> None:
+            gate = asyncio.get_running_loop().create_future()
+            subscribe_gates.append(gate)
+            await gate
+
+        @property
+        def messages(self) -> _IdleStream:
+            return _IdleStream()
+
+    monkeypatch.setattr(aiomqtt, "Client", _ControlledSubscribeClient)
+
+    async def noop(_message: Message) -> None:
+        return None
+
+    async def scenario() -> None:
+        async with MqttSession(
+            Settings.MQTT(url="mqtt://localhost", client_name="sub-livelock-test")
+        ) as session:
+            session.subscribe("hmd/session/sub-livelock", noop)
+            await asyncio.sleep(0)
+            assert len(subscribe_gates) == 1
+
+            # Resolve the subscribe future and call publish() in the same turn so
+            # _await_subscription_tasks runs before the task's done_callback.
+            subscribe_gates[0].set_result(None)
+            publish_task = asyncio.create_task(
+                session.publish("hmd/session/sub-livelock/state", "ok")
+            )
+            await asyncio.wait_for(publish_task, timeout=1.0)
+
+        assert ("hmd/session/sub-livelock/state", "ok") in published
+
+    asyncio.run(scenario())
+
+
+def test_publish_awaits_subscriptions_registered_while_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream_gate = asyncio.Event()
+    subscribe_gates: dict[str, asyncio.Future[None]] = {}
+    published: list[str] = []
+
+    class _IdleStream:
+        def __aiter__(self) -> "_IdleStream":
+            return self
+
+        async def __anext__(self) -> Message:
+            await stream_gate.wait()
+            raise StopAsyncIteration
+
+    class _ControlledSubscribeClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_ControlledSubscribeClient":
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            stream_gate.set()
+
+        async def publish(self, topic: str, *_args: object, **_kwargs: object) -> None:
+            published.append(topic)
+
+        async def subscribe(
+            self, topic: str, *_args: object, **_kwargs: object
+        ) -> None:
+            gate = asyncio.get_running_loop().create_future()
+            subscribe_gates[topic] = gate
+            await gate
+
+        @property
+        def messages(self) -> _IdleStream:
+            return _IdleStream()
+
+    monkeypatch.setattr(aiomqtt, "Client", _ControlledSubscribeClient)
+
+    async def noop(_message: Message) -> None:
+        return None
+
+    async def scenario() -> None:
+        async with MqttSession(
+            Settings.MQTT(url="mqtt://localhost", client_name="sub-reloop-test")
+        ) as session:
+            session.subscribe("hmd/session/sub-first", noop)
+            await asyncio.sleep(0)
+            assert "hmd/session/sub-first" in subscribe_gates
+
+            publish_task = asyncio.create_task(
+                session.publish("hmd/session/sub-reloop/state", "ok")
+            )
+            await asyncio.sleep(0)
+            assert not publish_task.done()
+
+            session.subscribe("hmd/session/sub-second", noop)
+            await asyncio.sleep(0)
+            assert "hmd/session/sub-second" in subscribe_gates
+
+            subscribe_gates["hmd/session/sub-first"].set_result(None)
+            await asyncio.sleep(0)
+            assert not publish_task.done()
+
+            subscribe_gates["hmd/session/sub-second"].set_result(None)
+            await asyncio.wait_for(publish_task, timeout=1.0)
+
+        assert "hmd/session/sub-reloop/state" in published
+
+    asyncio.run(scenario())
